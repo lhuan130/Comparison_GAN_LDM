@@ -5,5 +5,5 @@ imagenet_*
 myenv/
 *.out
 PyTorch-StudioGAN/
-
+outputs/
 .venv
