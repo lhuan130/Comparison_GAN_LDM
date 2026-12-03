@@ -2,7 +2,7 @@
 import torch
 from torchvision import datasets, transforms
 from torchvision.utils import save_image, make_grid
-from vae_mnist_spatial import SpatialVAE, decode_latents
+from mnist_ldm_vae import SpatialVAE, decode_latents
 
 
 def main():

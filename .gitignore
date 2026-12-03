@@ -6,4 +6,7 @@ myenv/
 *.out
 PyTorch-StudioGAN/
 outputs/
+runs/
 .venv
+__pycache__/
+*.pyc
