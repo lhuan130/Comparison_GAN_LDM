@@ -4,8 +4,8 @@ The MNIST script in this directory is not directly reusable for ImageNet64:
 it assumes one-channel 28x28 images, a 4x7x7 custom VAE latent, 10 classes,
 and a tiny 8x8 UNet.  This script keeps the same LDM structure but uses a
 pretrained RGB VAE (default: ``stabilityai/sd-vae-ft-mse``), ImageFolder data
-from ``data_in64/train`` and ``data_in64/valid``, and a 200-class conditional
-UNet.
+from ``data_in64/TINY_ILSVRC2012/train`` and
+``data_in64/TINY_ILSVRC2012/valid``, and a 200-class conditional UNet.
 
 Stages
 ------
@@ -18,7 +18,7 @@ Example
 -------
     python ldm/ldm_complete_imagenet64.py \
         --stage all \
-        --data-root ./data_in64 \
+        --data-root ./data_in64/TINY_ILSVRC2012 \
         --outdir runs/imagenet64_ldm \
         --vae-model stabilityai/sd-vae-ft-mse \
         --num-classes 200 \
@@ -134,7 +134,7 @@ def image_folder(root: str, split: str, image_size: int) -> datasets.ImageFolder
     if not path.exists():
         raise FileNotFoundError(
             f"ImageFolder split not found: {path}\n"
-            "Expected data_in64/train and data_in64/valid class folders."
+            "Expected <data-root>/train and <data-root>/valid class folders."
         )
     return datasets.ImageFolder(str(path), transform=image_transform(image_size))
 
@@ -710,7 +710,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("all", "encode", "diffusion", "sample"),
         default="all",
     )
-    parser.add_argument("--data-root", type=str, default="./data_in64")
+    parser.add_argument(
+        "--data-root",
+        type=str,
+        default="./data_in64/TINY_ILSVRC2012",
+    )
     parser.add_argument("--train-subdir", type=str, default="train")
     parser.add_argument("--valid-subdir", type=str, default="valid")
     parser.add_argument("--image-size", type=int, default=64)

@@ -38,7 +38,7 @@ echo "Evaluating checkpoint: $CKPT_DIR"
 ../.venv/bin/python src/main.py \
     -cfg src/configs/Tiny_ImageNet/ReACGAN.yaml \
     -ckpt "$CKPT_DIR" \
-    -data ../data_in64 \
+    -data ../data_in64/TINY_ILSVRC2012 \
     -save ../results/reacgan_tiny_infer \
     -metrics is fid prdc \
     -ref "valid" \

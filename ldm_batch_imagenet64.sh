@@ -34,7 +34,7 @@ fi
 #job
 .venv/bin/python ldm/ldm_complete_imagenet64.py \
     --stage all \
-    --data-root ./data_in64 \
+    --data-root ./data_in64/TINY_ILSVRC2012 \
     --outdir runs/imagenet64_ldm \
     "${VAE_ARGS[@]}" \
     --image-size 64 \
