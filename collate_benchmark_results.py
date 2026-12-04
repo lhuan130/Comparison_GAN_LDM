@@ -1,0 +1,555 @@
+"""Collate nvidia-smi benchmark CSVs and SLURM accounting data.
+
+For every ``benchmark/*.csv`` file this script:
+
+1. Extracts the SLURM job id from the filename
+   (``acgan_mnist_infer_3133330.csv`` -> ``3133330``).
+2. Looks for cached ``sacct``/``seff`` output at
+   ``benchmark/slurm_<job_id>/sacct.txt`` and
+   ``benchmark/slurm_<job_id>/seff.txt``. If present, it parses the saved
+   file. If not, it runs ``sacct``/``seff`` and saves successful output to
+   the same locations.
+3. Warns and skips a saved file that cannot be parsed.
+4. Parses ``memory.used [MiB]`` from the CSV and reports min/max/average.
+5. Prints a table with:
+   Job Script Name, Average Memory Usage, Average Memory Usage %,
+   Maximum Memory Usage, Job Walltime.
+
+``sacct`` and ``seff`` are cluster-only tools. If they are unavailable or
+fail, the script continues and uses the CSV timestamps as the walltime
+fallback.
+
+Example
+-------
+    python collate_benchmark_results.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+SACCT_FORMAT = "jobid,jobname%26,avecpu,maxrss,cputime,allocTRES%42,state"
+SLURM_STATE_RE = re.compile(
+    r"\b(COMPLETED|FAILED|CANCELLED|TIMEOUT|RUNNING|PENDING|"
+    r"OUT_OF_MEMORY|NODE_FAIL|PREEMPTED|BOOT_FAIL|DEADLINE)\b"
+)
+
+
+@dataclass
+class BenchmarkRecord:
+    csv_path: Path
+    script_name: str
+    job_id: Optional[str]
+    memory_samples_mib: list[float] = field(default_factory=list)
+    timestamps: list[datetime] = field(default_factory=list)
+    seff_walltime: Optional[str] = None
+    walltime_source: str = "n/a"
+    sacct_file: Optional[Path] = None
+    seff_file: Optional[Path] = None
+    sacct_state: Optional[str] = None
+    sacct_maxrss: Optional[str] = None
+    seff_state: Optional[str] = None
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def minimum_mib(self) -> Optional[float]:
+        return min(self.memory_samples_mib) if self.memory_samples_mib else None
+
+    @property
+    def maximum_mib(self) -> Optional[float]:
+        return max(self.memory_samples_mib) if self.memory_samples_mib else None
+
+    @property
+    def average_mib(self) -> Optional[float]:
+        if not self.memory_samples_mib:
+            return None
+        return sum(self.memory_samples_mib) / len(self.memory_samples_mib)
+
+    @property
+    def average_percent_of_max(self) -> Optional[float]:
+        average = self.average_mib
+        maximum = self.maximum_mib
+        if average is None or maximum is None or maximum <= 0:
+            return None
+        return 100.0 * average / maximum
+
+    @property
+    def walltime(self) -> str:
+        if self.seff_walltime:
+            return self.seff_walltime
+        if len(self.timestamps) >= 2:
+            seconds = (max(self.timestamps) - min(self.timestamps)).total_seconds()
+            if seconds > 0:
+                return format_duration(seconds)
+        return "N/A"
+
+
+def format_duration(seconds: float) -> str:
+    total = int(round(seconds))
+    days, remainder = divmod(total, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if days:
+        return f"{days}-{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def significant_four(value: Optional[float]) -> str:
+    if value is None:
+        return "N/A"
+    return f"{value:.4g}"
+
+
+def format_memory_mib(value: Optional[float]) -> str:
+    """Format min/max memory without scientific notation."""
+    if value is None:
+        return "N/A"
+    return f"{value:,.0f} MiB"
+
+
+def parse_timestamp(raw: str) -> Optional[datetime]:
+    text = raw.strip()
+    if not text:
+        return None
+    formats = (
+        "%Y/%m/%d %H:%M:%S.%f",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S.%f",
+        "%Y-%m-%d %H:%M:%S",
+    )
+    for fmt in formats:
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+_MEMORY_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([KMG]i?B|B)?", re.IGNORECASE)
+
+
+def parse_memory_mib(raw: str) -> Optional[float]:
+    """Parse nvidia-smi memory values (normally MiB) into MiB."""
+    match = _MEMORY_RE.search(raw)
+    if not match:
+        return None
+    value = float(match.group(1))
+    unit = (match.group(2) or "MiB").lower()
+    if unit in ("kib", "kb"):
+        return value / 1024.0
+    if unit in ("mib", "mb"):
+        return value
+    if unit in ("gib", "gb"):
+        return value * 1024.0
+    if unit == "b":
+        return value / (1024.0 * 1024.0)
+    return value
+
+
+def find_header(fieldnames: list[str], needle: str) -> Optional[str]:
+    for name in fieldnames:
+        if name and needle in name.lower():
+            return name
+    return None
+
+
+def parse_csv(record: BenchmarkRecord) -> None:
+    with record.csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames:
+            record.warnings.append("CSV has no header")
+            return
+
+        memory_key = None
+        for name in reader.fieldnames:
+            if name and "memory.used" in name.lower():
+                memory_key = name
+                break
+        if memory_key is None:
+            memory_key = find_header(reader.fieldnames, "memory")
+        timestamp_key = find_header(reader.fieldnames, "timestamp")
+
+        if memory_key is None:
+            record.warnings.append("No memory column found in CSV")
+            return
+        if timestamp_key is None:
+            record.warnings.append("No timestamp column found in CSV")
+
+        for row in reader:
+            memory = parse_memory_mib(row.get(memory_key, ""))
+            if memory is not None:
+                record.memory_samples_mib.append(memory)
+
+            if timestamp_key:
+                timestamp = parse_timestamp(row.get(timestamp_key, ""))
+                if timestamp is not None:
+                    record.timestamps.append(timestamp)
+
+
+def parse_sacct_text(text: str, job_id: str) -> Optional[dict]:
+    """Parse enough of sacct output to confirm it belongs to the job."""
+    if not text.strip() or job_id not in text:
+        return None
+
+    state_match = SLURM_STATE_RE.search(text)
+    if not state_match:
+        return None
+
+    maxrss = None
+    for line in text.splitlines():
+        if ".bat" not in line:
+            continue
+        for token in line.split():
+            if re.fullmatch(r"\d+(?:\.\d+)?[KMG]", token):
+                maxrss = token
+                break
+        if maxrss:
+            break
+
+    return {
+        "state": state_match.group(1),
+        "maxrss": maxrss,
+    }
+
+
+def parse_seff_text(text: str) -> Optional[dict]:
+    """Parse walltime and state from seff output."""
+    walltime = None
+    state = None
+    for line in text.splitlines():
+        if "Job Wall-clock time" in line:
+            _, _, value = line.partition(":")
+            value = value.strip()
+            if value:
+                walltime = value
+        if line.strip().startswith("State:"):
+            state_match = SLURM_STATE_RE.search(line)
+            if state_match:
+                state = state_match.group(1)
+
+    if not walltime:
+        return None
+    return {"walltime": walltime, "state": state}
+
+
+def slurm_paths(benchmark_dir: Path, job_id: str) -> tuple[Path, Path, Path]:
+    """Return the canonical cache locations for one job.
+
+    Everything is stored under ``benchmark/slurm_<job_id>/``:
+        sacct.txt
+        seff.txt
+    """
+    slurm_dir = benchmark_dir / f"slurm_{job_id}"
+    return slurm_dir, slurm_dir / "sacct.txt", slurm_dir / "seff.txt"
+
+
+def run_tool(
+    command: list[str],
+    output_path: Path,
+    error_path: Path,
+) -> tuple[bool, str]:
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except FileNotFoundError:
+        return False, f"{command[0]} not found"
+    except subprocess.TimeoutExpired:
+        return False, f"{command[0]} timed out after 60 seconds"
+    except OSError as exc:
+        return False, f"{command[0]} failed: {exc}"
+
+    if result.returncode != 0:
+        error_path.write_text(result.stderr or result.stdout, encoding="utf-8")
+        return False, f"{command[0]} exited with code {result.returncode}"
+    output_path.write_text(result.stdout, encoding="utf-8")
+    return True, result.stdout
+
+
+def collect_record(
+    csv_path: Path,
+    benchmark_dir: Path,
+    sacct_path: Optional[str],
+    seff_path: Optional[str],
+) -> BenchmarkRecord:
+    stem = csv_path.stem
+    match = re.match(r"^(?P<name>.+)_(?P<jobid>\d+)$", stem)
+    if match:
+        script_name = match.group("name")
+        job_id = match.group("jobid")
+    else:
+        script_name = stem
+        job_id = None
+
+    record = BenchmarkRecord(
+        csv_path=csv_path,
+        script_name=script_name,
+        job_id=job_id,
+    )
+    parse_csv(record)
+    if record.timestamps:
+        record.walltime_source = "csv"
+
+    if job_id is None:
+        record.warnings.append("No job id in filename; skipped sacct/seff")
+        return record
+
+    slurm_dir, sacct_file, seff_file = slurm_paths(benchmark_dir, job_id)
+
+    # --- sacct: reuse benchmark/slurm_<job_id>/sacct.txt first. ---
+    if sacct_file.exists():
+        parsed = parse_sacct_text(
+            sacct_file.read_text(encoding="utf-8", errors="replace"),
+            job_id,
+        )
+        if parsed is None:
+            record.warnings.append(
+                f"sacct: could not parse saved file {sacct_file}; skipped"
+            )
+        else:
+            record.sacct_file = sacct_file
+            record.sacct_state = parsed["state"]
+            record.sacct_maxrss = parsed["maxrss"]
+    elif sacct_path:
+        slurm_dir.mkdir(parents=True, exist_ok=True)
+        ok, message = run_tool(
+            [
+                sacct_path,
+                "-j",
+                job_id,
+                f"--format={SACCT_FORMAT}",
+            ],
+            sacct_file,
+            slurm_dir / "sacct.err.txt",
+        )
+        if ok:
+            parsed = parse_sacct_text(message, job_id)
+            if parsed is None:
+                record.warnings.append(
+                    f"sacct: could not parse output for job {job_id}; skipped"
+                )
+            else:
+                record.sacct_file = sacct_file
+                record.sacct_state = parsed["state"]
+                record.sacct_maxrss = parsed["maxrss"]
+        else:
+            record.warnings.append(f"sacct: {message}")
+    else:
+        record.warnings.append(
+            f"sacct: not found and no saved output at {sacct_file}; skipped"
+        )
+
+    # --- seff: reuse benchmark/slurm_<job_id>/seff.txt first. ---
+    if seff_file.exists():
+        parsed = parse_seff_text(
+            seff_file.read_text(encoding="utf-8", errors="replace")
+        )
+        if parsed is None:
+            record.warnings.append(
+                f"seff: could not parse saved file {seff_file}; skipped"
+            )
+        else:
+            record.seff_file = seff_file
+            record.seff_walltime = parsed["walltime"]
+            record.seff_state = parsed["state"]
+            record.walltime_source = "seff"
+    elif seff_path:
+        slurm_dir.mkdir(parents=True, exist_ok=True)
+        ok, message = run_tool(
+            [seff_path, job_id],
+            seff_file,
+            slurm_dir / "seff.err.txt",
+        )
+        if ok:
+            parsed = parse_seff_text(message)
+            if parsed is None:
+                record.warnings.append(
+                    f"seff: could not parse output for job {job_id}; skipped"
+                )
+            else:
+                record.seff_file = seff_file
+                record.seff_walltime = parsed["walltime"]
+                record.seff_state = parsed["state"]
+                record.walltime_source = "seff"
+        else:
+            record.warnings.append(f"seff: {message}")
+    else:
+        record.warnings.append(
+            f"seff: not found and no saved output at {seff_file}; skipped"
+        )
+
+    return record
+
+
+def print_table(records: list[BenchmarkRecord]) -> None:
+    headers = [
+        "Job Script Name",
+        "Average Memory Usage (MiB)",
+        "Average Memory Usage %",
+        "Maximum Memory Usage (MiB)",
+        "Job Walltime",
+    ]
+    print("| " + " | ".join(headers) + " |")
+    print("|" + "|".join(["---"] + ["---:"] * (len(headers) - 1)) + "|")
+    for record in records:
+        average = record.average_mib
+        maximum = record.maximum_mib
+        percent = record.average_percent_of_max
+        print(
+            "| "
+            + " | ".join(
+                [
+                    record.script_name,
+                    f"{significant_four(average)} MiB",
+                    "N/A" if percent is None else f"{percent:.4g}%",
+                    format_memory_mib(maximum),
+                    record.walltime,
+                ]
+            )
+            + " |"
+        )
+
+
+def print_details(records: list[BenchmarkRecord]) -> None:
+    print("\nDetails:")
+    for record in records:
+        details = [
+            f"file={record.csv_path.name}",
+            f"job_id={record.job_id or 'N/A'}",
+            f"samples={len(record.memory_samples_mib)}",
+            f"min={significant_four(record.minimum_mib)} MiB",
+            f"walltime_source={record.walltime_source}",
+        ]
+        if record.sacct_file:
+            details.append(
+                f"sacct={record.sacct_file} "
+                f"(state={record.sacct_state or 'N/A'}, "
+                f"maxrss={record.sacct_maxrss or 'N/A'})"
+            )
+        if record.seff_file:
+            details.append(
+                f"seff={record.seff_file} "
+                f"(state={record.seff_state or 'N/A'})"
+            )
+        print(f"- {record.script_name}: " + ", ".join(details))
+        for warning in record.warnings:
+            print(f"  warning: {warning}")
+
+
+def write_summary(records: list[BenchmarkRecord], outdir: Path) -> None:
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    csv_path = outdir / "summary.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(
+            [
+                "job_script_name",
+                "job_id",
+                "average_memory_mib",
+                "average_memory_pct_of_max",
+                "maximum_memory_mib",
+                "minimum_memory_mib",
+                "samples",
+                "job_walltime",
+                "walltime_source",
+            ]
+        )
+        for record in records:
+            writer.writerow(
+                [
+                    record.script_name,
+                    record.job_id or "",
+                    significant_four(record.average_mib),
+                    "N/A"
+                    if record.average_percent_of_max is None
+                    else f"{record.average_percent_of_max:.4g}",
+                    "N/A" if record.maximum_mib is None else f"{record.maximum_mib:.0f}",
+                    "N/A" if record.minimum_mib is None else f"{record.minimum_mib:.0f}",
+                    len(record.memory_samples_mib),
+                    record.walltime,
+                    record.walltime_source,
+                ]
+            )
+
+    md_path = outdir / "summary.md"
+    with md_path.open("w", encoding="utf-8") as fh:
+        headers = [
+            "Job Script Name",
+            "Average Memory Usage (MiB)",
+            "Average Memory Usage %",
+            "Maximum Memory Usage (MiB)",
+            "Job Walltime",
+        ]
+        fh.write("| " + " | ".join(headers) + " |\n")
+        fh.write("|" + "|".join(["---"] + ["---:"] * (len(headers) - 1)) + "|\n")
+        for record in records:
+            fh.write(
+                "| "
+                + " | ".join(
+                    [
+                        record.script_name,
+                        f"{significant_four(record.average_mib)} MiB",
+                        "N/A"
+                        if record.average_percent_of_max is None
+                        else f"{record.average_percent_of_max:.4g}%",
+                        format_memory_mib(record.maximum_mib),
+                        record.walltime,
+                    ]
+                )
+                + " |\n"
+            )
+
+    print(f"\nSaved {csv_path}")
+    print(f"Saved {md_path}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Collate nvidia-smi benchmark CSVs with SLURM sacct/seff data.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--benchmark-dir", type=Path, default=Path("benchmark"))
+    parser.add_argument(
+        "--outdir", type=Path, default=Path("benchmark/collated")
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+
+    csv_files = sorted(args.benchmark_dir.glob("*.csv"))
+    if not csv_files:
+        print(f"No CSV files found in {args.benchmark_dir}", file=sys.stderr)
+        return 1
+
+    sacct_path = shutil.which("sacct")
+    seff_path = shutil.which("seff")
+
+    records = [
+        collect_record(csv_path, args.benchmark_dir, sacct_path, seff_path)
+        for csv_path in csv_files
+    ]
+
+    print_table(records)
+    print_details(records)
+    write_summary(records, args.outdir)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
