@@ -3,9 +3,7 @@ import torch.nn.functional as F
 import matplotlib.pyplot as plt
 from pathlib import Path
 
-from acgan import Generator, Discriminator, LATENT_DIM, NUM_CLASSES, DEVICE
-# ^ adjust import to wherever your model classes live; if you kept everything
-#   in one file, just import from that file instead.
+from acgan_mnist import Generator, Discriminator, LATENT_DIM, NUM_CLASSES, DEVICE
 
 # ----------------------------------------------------------------------
 # 1. Load a checkpoint into fresh models (eval mode)
