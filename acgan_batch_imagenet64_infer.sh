@@ -12,7 +12,7 @@ mkdir -p benchmark
 cd PyTorch-StudioGAN
 
 #gpu benchmarking
-nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv -l 5 > ../benchmark/acgan_imagenet64_infer_${SLURM_JOB_ID}.csv &
+nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used --format=csv -l 5 > ../benchmark/acgan_imagenet64_infer_${SLURM_JOB_ID}.csv &
 SMI_PID=$!
 cleanup() {
     if [ -n "$SMI_PID" ]; then
