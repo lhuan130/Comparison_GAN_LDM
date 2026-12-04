@@ -10,10 +10,18 @@ For every ``benchmark/*.csv`` file this script:
    file. If not, it runs ``sacct``/``seff`` and saves successful output to
    the same locations.
 3. Warns and skips a saved file that cannot be parsed.
-4. Parses ``memory.used [MiB]`` from the CSV and reports min/max/average.
+4. Parses ``memory.used [MiB]``, groups rows that belong to the same
+   timestamp/cycle, sums the indexed GPUs into one value per timestamp, and
+   reports combined min/max/average.
 5. Prints a table with:
    Job Script Name, Average Memory Usage, Average Memory Usage %,
    Maximum Memory Usage, Job Walltime.
+
+The per-GPU breakdown is still shown in the details output. New CSVs should
+include an ``index`` or ``uuid`` column in the nvidia-smi query. For legacy
+CSVs, rows are grouped into per-sample cycles using timestamp gaps, and the
+resulting devices are labelled ``gpu_0``, ``gpu_1``, ...; these are
+positional, not stable physical GPU IDs.
 
 ``sacct`` and ``seff`` are cluster-only tools. If they are unavailable or
 fail, the script continues and uses the CSV timestamps as the walltime
@@ -35,7 +43,6 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 SACCT_FORMAT = "jobid,jobname%26,avecpu,maxrss,cputime,allocTRES%42,state"
 SLURM_STATE_RE = re.compile(
@@ -48,34 +55,44 @@ SLURM_STATE_RE = re.compile(
 class BenchmarkRecord:
     csv_path: Path
     script_name: str
-    job_id: Optional[str]
+    job_id: str | None
     memory_samples_mib: list[float] = field(default_factory=list)
+    combined_samples_mib: list[float] = field(default_factory=list)
+    gpu_samples_mib: dict[str, list[float]] = field(default_factory=dict)
+    cycle_widths: list[int] = field(default_factory=list)
+    gpu_source: str = "unknown"
     timestamps: list[datetime] = field(default_factory=list)
-    seff_walltime: Optional[str] = None
+    seff_walltime: str | None = None
     walltime_source: str = "n/a"
-    sacct_file: Optional[Path] = None
-    seff_file: Optional[Path] = None
-    sacct_state: Optional[str] = None
-    sacct_maxrss: Optional[str] = None
-    seff_state: Optional[str] = None
+    sacct_file: Path | None = None
+    seff_file: Path | None = None
+    sacct_state: str | None = None
+    sacct_maxrss: str | None = None
+    seff_state: str | None = None
     warnings: list[str] = field(default_factory=list)
 
     @property
-    def minimum_mib(self) -> Optional[float]:
-        return min(self.memory_samples_mib) if self.memory_samples_mib else None
+    def sample_values(self) -> list[float]:
+        """Combined per-timestamp values, or raw rows as a fallback."""
+        return self.combined_samples_mib or self.memory_samples_mib
 
     @property
-    def maximum_mib(self) -> Optional[float]:
-        return max(self.memory_samples_mib) if self.memory_samples_mib else None
+    def minimum_mib(self) -> float | None:
+        return min(self.sample_values) if self.sample_values else None
 
     @property
-    def average_mib(self) -> Optional[float]:
-        if not self.memory_samples_mib:
+    def maximum_mib(self) -> float | None:
+        return max(self.sample_values) if self.sample_values else None
+
+    @property
+    def average_mib(self) -> float | None:
+        values = self.sample_values
+        if not values:
             return None
-        return sum(self.memory_samples_mib) / len(self.memory_samples_mib)
+        return sum(values) / len(values)
 
     @property
-    def average_percent_of_max(self) -> Optional[float]:
+    def average_percent_of_max(self) -> float | None:
         average = self.average_mib
         maximum = self.maximum_mib
         if average is None or maximum is None or maximum <= 0:
@@ -92,9 +109,32 @@ class BenchmarkRecord:
                 return format_duration(seconds)
         return "N/A"
 
+    def gpu_metrics(self) -> list[dict]:
+        """Per-GPU min/max/average, preserving CSV order."""
+        groups = self.gpu_samples_mib or {"all": self.memory_samples_mib}
+        rows = []
+        for gpu, values in groups.items():
+            if not values:
+                continue
+            average = sum(values) / len(values)
+            maximum = max(values)
+            rows.append(
+                {
+                    "gpu": gpu,
+                    "samples": len(values),
+                    "minimum_mib": min(values),
+                    "maximum_mib": maximum,
+                    "average_mib": average,
+                    "average_percent_of_max": (
+                        100.0 * average / maximum if maximum > 0 else None
+                    ),
+                }
+            )
+        return rows
+
 
 def format_duration(seconds: float) -> str:
-    total = int(round(seconds))
+    total = round(seconds)
     days, remainder = divmod(total, 86400)
     hours, remainder = divmod(remainder, 3600)
     minutes, secs = divmod(remainder, 60)
@@ -103,20 +143,20 @@ def format_duration(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
-def significant_four(value: Optional[float]) -> str:
+def significant_four(value: float | None) -> str:
     if value is None:
         return "N/A"
     return f"{value:.4g}"
 
 
-def format_memory_mib(value: Optional[float]) -> str:
+def format_memory_mib(value: float | None) -> str:
     """Format min/max memory without scientific notation."""
     if value is None:
         return "N/A"
     return f"{value:,.0f} MiB"
 
 
-def parse_timestamp(raw: str) -> Optional[datetime]:
+def parse_timestamp(raw: str) -> datetime | None:
     text = raw.strip()
     if not text:
         return None
@@ -137,7 +177,7 @@ def parse_timestamp(raw: str) -> Optional[datetime]:
 _MEMORY_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([KMG]i?B|B)?", re.IGNORECASE)
 
 
-def parse_memory_mib(raw: str) -> Optional[float]:
+def parse_memory_mib(raw: str) -> float | None:
     """Parse nvidia-smi memory values (normally MiB) into MiB."""
     match = _MEMORY_RE.search(raw)
     if not match:
@@ -155,14 +195,60 @@ def parse_memory_mib(raw: str) -> Optional[float]:
     return value
 
 
-def find_header(fieldnames: list[str], needle: str) -> Optional[str]:
+def find_header(fieldnames: list[str], needle: str) -> str | None:
     for name in fieldnames:
         if name and needle in name.lower():
             return name
     return None
 
 
-def parse_csv(record: BenchmarkRecord) -> None:
+def find_gpu_header(fieldnames: list[str]) -> str | None:
+    for name in fieldnames:
+        if not name:
+            continue
+        normalized = name.strip().lower()
+        if normalized in ("index", "gpu", "gpu_index", "gpu_uuid", "uuid"):
+            return name
+    return None
+
+
+def split_cycles(
+    rows: list[tuple[datetime | None, float]],
+    cycle_gap: float,
+) -> list[list[tuple[datetime | None, float]]]:
+    """Split nvidia-smi rows into per-sample cycles.
+
+    nvidia-smi prints one row per GPU for each sampling interval. Rows from
+    the same interval are milliseconds apart, while intervals are separated
+    by the ``-l`` period. A gap threshold recovers the per-GPU rows for legacy
+    CSVs that do not contain an index/uuid column.
+    """
+    groups: list[list[tuple[datetime | None, float]]] = []
+    current: list[tuple[datetime | None, float]] = []
+    previous: datetime | None = None
+
+    for timestamp, memory in rows:
+        if (
+            previous is not None
+            and timestamp is not None
+            and (timestamp - previous).total_seconds() > cycle_gap
+        ):
+            groups.append(current)
+            current = []
+        current.append((timestamp, memory))
+        if timestamp is not None:
+            previous = timestamp
+
+    if current:
+        groups.append(current)
+    return groups
+
+
+def parse_csv(
+    record: BenchmarkRecord,
+    cycle_gap: float = 0.5,
+    rows_per_cycle: int = 0,
+) -> None:
     with record.csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
         if not reader.fieldnames:
@@ -177,6 +263,7 @@ def parse_csv(record: BenchmarkRecord) -> None:
         if memory_key is None:
             memory_key = find_header(reader.fieldnames, "memory")
         timestamp_key = find_header(reader.fieldnames, "timestamp")
+        gpu_key = find_gpu_header(reader.fieldnames)
 
         if memory_key is None:
             record.warnings.append("No memory column found in CSV")
@@ -184,18 +271,99 @@ def parse_csv(record: BenchmarkRecord) -> None:
         if timestamp_key is None:
             record.warnings.append("No timestamp column found in CSV")
 
+        raw_rows: list[tuple[datetime | None, float, str | None]] = []
         for row in reader:
             memory = parse_memory_mib(row.get(memory_key, ""))
-            if memory is not None:
-                record.memory_samples_mib.append(memory)
+            if memory is None:
+                continue
+            timestamp = (
+                parse_timestamp(row.get(timestamp_key, ""))
+                if timestamp_key
+                else None
+            )
+            gpu_label = row.get(gpu_key, "").strip() if gpu_key else None
+            record.memory_samples_mib.append(memory)
+            if timestamp is not None:
+                record.timestamps.append(timestamp)
+            raw_rows.append((timestamp, memory, gpu_label))
 
-            if timestamp_key:
-                timestamp = parse_timestamp(row.get(timestamp_key, ""))
-                if timestamp is not None:
-                    record.timestamps.append(timestamp)
+        if not raw_rows:
+            record.warnings.append("No valid memory samples found")
+            return
+
+        def add_groups(
+            groups: list[list[tuple[datetime | None, float, str | None]]],
+            source: str,
+        ) -> None:
+            record.gpu_source = source
+            max_width = max(len(group) for group in groups)
+            for group in groups:
+                combined = sum(memory for _, memory, _ in group)
+                record.combined_samples_mib.append(combined)
+                record.cycle_widths.append(len(group))
+
+                for position, (_, memory, gpu_label) in enumerate(group):
+                    if gpu_key:
+                        name = gpu_label or "unknown"
+                        if name.isdigit():
+                            name = f"gpu_{name}"
+                    else:
+                        name = (
+                            "all" if max_width == 1 else f"gpu_{position}"
+                        )
+                    record.gpu_samples_mib.setdefault(name, []).append(memory)
+
+            if len(set(record.cycle_widths)) > 1:
+                record.warnings.append(
+                    "Cycle widths vary; some timestamps have fewer GPU rows. "
+                    "Combined values sum only the rows that were present."
+                )
+
+        if rows_per_cycle > 0:
+            groups = [
+                raw_rows[start : start + rows_per_cycle]
+                for start in range(0, len(raw_rows), rows_per_cycle)
+            ]
+            add_groups(groups, "rows-per-cycle")
+            return
+
+        if not any(timestamp is not None for timestamp, _, _ in raw_rows):
+            # Without timestamps we cannot combine rows into a timestamp.
+            record.gpu_source = "all"
+            record.combined_samples_mib = list(record.memory_samples_mib)
+            record.cycle_widths = [1] * len(record.memory_samples_mib)
+            record.gpu_samples_mib["all"] = list(record.memory_samples_mib)
+            record.warnings.append(
+                "No parsable timestamps; cannot combine GPUs per timestamp. "
+                "Use --rows-per-cycle or add a timestamp column."
+            )
+            return
+
+        timed = [(timestamp, memory) for timestamp, memory, _ in raw_rows]
+        cycle_groups = split_cycles(timed, cycle_gap)
+        if not cycle_groups:
+            record.warnings.append("No timestamp groups found")
+            return
+
+        # ``split_cycles`` preserves file order, so the cycle lengths map
+        # directly onto consecutive slices of raw_rows, labels included.
+        raw_groups = []
+        offset = 0
+        for group in cycle_groups:
+            raw_groups.append(raw_rows[offset : offset + len(group)])
+            offset += len(group)
+
+        if gpu_key:
+            add_groups(raw_groups, "index")
+        else:
+            add_groups(raw_groups, "cycle")
+            record.warnings.append(
+                "GPU names are positional (gpu_0, gpu_1, ...) inferred from "
+                "timestamp cycles; add index/uuid to nvidia-smi for exact IDs."
+            )
 
 
-def parse_sacct_text(text: str, job_id: str) -> Optional[dict]:
+def parse_sacct_text(text: str, job_id: str) -> dict | None:
     """Parse enough of sacct output to confirm it belongs to the job."""
     if not text.strip() or job_id not in text:
         return None
@@ -221,7 +389,7 @@ def parse_sacct_text(text: str, job_id: str) -> Optional[dict]:
     }
 
 
-def parse_seff_text(text: str) -> Optional[dict]:
+def parse_seff_text(text: str) -> dict | None:
     """Parse walltime and state from seff output."""
     walltime = None
     state = None
@@ -282,8 +450,10 @@ def run_tool(
 def collect_record(
     csv_path: Path,
     benchmark_dir: Path,
-    sacct_path: Optional[str],
-    seff_path: Optional[str],
+    sacct_path: str | None,
+    seff_path: str | None,
+    cycle_gap: float = 0.5,
+    rows_per_cycle: int = 0,
 ) -> BenchmarkRecord:
     stem = csv_path.stem
     match = re.match(r"^(?P<name>.+)_(?P<jobid>\d+)$", stem)
@@ -299,7 +469,7 @@ def collect_record(
         script_name=script_name,
         job_id=job_id,
     )
-    parse_csv(record)
+    parse_csv(record, cycle_gap=cycle_gap, rows_per_cycle=rows_per_cycle)
     if record.timestamps:
         record.walltime_source = "csv"
 
@@ -405,17 +575,15 @@ def print_table(records: list[BenchmarkRecord]) -> None:
     print("| " + " | ".join(headers) + " |")
     print("|" + "|".join(["---"] + ["---:"] * (len(headers) - 1)) + "|")
     for record in records:
-        average = record.average_mib
-        maximum = record.maximum_mib
         percent = record.average_percent_of_max
         print(
             "| "
             + " | ".join(
                 [
                     record.script_name,
-                    f"{significant_four(average)} MiB",
+                    f"{significant_four(record.average_mib)} MiB",
                     "N/A" if percent is None else f"{percent:.4g}%",
-                    format_memory_mib(maximum),
+                    format_memory_mib(record.maximum_mib),
                     record.walltime,
                 ]
             )
@@ -426,13 +594,32 @@ def print_table(records: list[BenchmarkRecord]) -> None:
 def print_details(records: list[BenchmarkRecord]) -> None:
     print("\nDetails:")
     for record in records:
+        gpu_details = []
+        for gpu in record.gpu_metrics():
+            gpu_details.append(
+                f"{gpu['gpu']}: n={gpu['samples']}, "
+                f"min={format_memory_mib(gpu['minimum_mib'])}, "
+                f"avg={significant_four(gpu['average_mib'])} MiB, "
+                f"max={format_memory_mib(gpu['maximum_mib'])}"
+            )
         details = [
             f"file={record.csv_path.name}",
             f"job_id={record.job_id or 'N/A'}",
-            f"samples={len(record.memory_samples_mib)}",
-            f"min={significant_four(record.minimum_mib)} MiB",
+            (
+                f"samples={len(record.combined_samples_mib)} timestamps "
+                f"from {len(record.memory_samples_mib)} rows"
+            ),
+            f"combined_min={format_memory_mib(record.minimum_mib)}",
+            f"combined_avg={significant_four(record.average_mib)} MiB",
+            f"combined_max={format_memory_mib(record.maximum_mib)}",
+            f"gpu_source={record.gpu_source}",
             f"walltime_source={record.walltime_source}",
         ]
+        if record.cycle_widths:
+            details.append(
+                "cycle_widths="
+                + ",".join(str(width) for width in sorted(set(record.cycle_widths)))
+            )
         if record.sacct_file:
             details.append(
                 f"sacct={record.sacct_file} "
@@ -445,6 +632,8 @@ def print_details(records: list[BenchmarkRecord]) -> None:
                 f"(state={record.seff_state or 'N/A'})"
             )
         print(f"- {record.script_name}: " + ", ".join(details))
+        if gpu_details:
+            print("  gpus: " + "; ".join(gpu_details))
         for warning in record.warnings:
             print(f"  warning: {warning}")
 
@@ -463,9 +652,12 @@ def write_summary(records: list[BenchmarkRecord], outdir: Path) -> None:
                 "average_memory_pct_of_max",
                 "maximum_memory_mib",
                 "minimum_memory_mib",
-                "samples",
+                "timestamp_samples",
+                "raw_rows",
                 "job_walltime",
                 "walltime_source",
+                "gpu_source",
+                "gpu_count",
             ]
         )
         for record in records:
@@ -479,9 +671,12 @@ def write_summary(records: list[BenchmarkRecord], outdir: Path) -> None:
                     else f"{record.average_percent_of_max:.4g}",
                     "N/A" if record.maximum_mib is None else f"{record.maximum_mib:.0f}",
                     "N/A" if record.minimum_mib is None else f"{record.minimum_mib:.0f}",
+                    len(record.combined_samples_mib),
                     len(record.memory_samples_mib),
                     record.walltime,
                     record.walltime_source,
+                    record.gpu_source,
+                    len(record.gpu_samples_mib),
                 ]
             )
 
@@ -495,17 +690,18 @@ def write_summary(records: list[BenchmarkRecord], outdir: Path) -> None:
             "Job Walltime",
         ]
         fh.write("| " + " | ".join(headers) + " |\n")
-        fh.write("|" + "|".join(["---"] + ["---:"] * (len(headers) - 1)) + "|\n")
+        fh.write(
+            "|" + "|".join(["---"] + ["---:"] * (len(headers) - 1)) + "|\n"
+        )
         for record in records:
+            percent = record.average_percent_of_max
             fh.write(
                 "| "
                 + " | ".join(
                     [
                         record.script_name,
                         f"{significant_four(record.average_mib)} MiB",
-                        "N/A"
-                        if record.average_percent_of_max is None
-                        else f"{record.average_percent_of_max:.4g}%",
+                        "N/A" if percent is None else f"{percent:.4g}%",
                         format_memory_mib(record.maximum_mib),
                         record.walltime,
                     ]
@@ -526,6 +722,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--outdir", type=Path, default=Path("benchmark/collated")
     )
+    parser.add_argument(
+        "--cycle-gap",
+        type=float,
+        default=0.5,
+        help=(
+            "Seconds between rows from different nvidia-smi cycles. Used only "
+            "for legacy CSVs without an index/uuid column."
+        ),
+    )
+    parser.add_argument(
+        "--rows-per-cycle",
+        type=int,
+        default=0,
+        help=(
+            "Override cycle detection for legacy CSVs by grouping this many "
+            "rows per GPU cycle (e.g. 4). 0 means infer from timestamps."
+        ),
+    )
     return parser
 
 
@@ -540,8 +754,22 @@ def main(argv: list[str] | None = None) -> int:
     sacct_path = shutil.which("sacct")
     seff_path = shutil.which("seff")
 
+    if args.cycle_gap <= 0:
+        print("--cycle-gap must be positive", file=sys.stderr)
+        return 2
+    if args.rows_per_cycle < 0:
+        print("--rows-per-cycle must be >= 0", file=sys.stderr)
+        return 2
+
     records = [
-        collect_record(csv_path, args.benchmark_dir, sacct_path, seff_path)
+        collect_record(
+            csv_path,
+            args.benchmark_dir,
+            sacct_path,
+            seff_path,
+            cycle_gap=args.cycle_gap,
+            rows_per_cycle=args.rows_per_cycle,
+        )
         for csv_path in csv_files
     ]
 
