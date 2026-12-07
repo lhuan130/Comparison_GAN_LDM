@@ -12,10 +12,10 @@ For every ``benchmark/mig_mem_*.csv`` file this script:
    file. If not, it runs ``sacct``/``seff`` and saves successful output to
    the same locations.
 3. Warns and skips a saved file that cannot be parsed.
-4. Parses the ``FBUSD`` column (DCGM field 252, framebuffer used, MiB) and
-   reports combined min/max/average memory usage. The other dcgmi columns --
-   total/free/reserved (250/251/253), the used-percent ratio (254, ``FBUSP``),
-   and the activity ratios (1001-1005) -- are ignored.
+4. Parses the ``fb_used_bytes`` column (DCGM field 1627, framebuffer used in
+   bytes, converted to MiB) and reports combined min/max/average memory usage.
+   The other dcgmi columns -- capacity/free/reserved (1625/1626/1628) and the
+   activity ratios (1001-1005) -- are ignored.
 5. Prints a table with:
    Job Script Name, Average Memory Usage, Average Memory Usage %,
    Maximum Memory Usage, Job Walltime.
@@ -207,15 +207,14 @@ def find_header(fieldnames: list[str], needle: str) -> str | None:
     return None
 
 
-# map_dcgmi.sh monitors DCGM fields 250-254 and 1001-1005. Only field 252
-# (``FBUSD``/``fb_used``, framebuffer used) is a memory *size* in MiB. Field
-# 254 (``FBUSP``/``fb_used_percent``) is a ratio, and fields 250/251/253 are
-# total/free/reserved, so all of those must be excluded from the memory math.
-_MEMORY_HEADER_NAMES = ("fbusd", "fb_used")
+# map_dcgmi.sh now emits a stable ``fb_used_bytes`` column (DCGM field 1627,
+# framebuffer used, in bytes).  ``fb_used``/``fbusd`` are the older field 252
+# (MiB) names, kept for backward compatibility with earlier CSVs.
+_MEMORY_HEADER_NAMES = ("fb_used_bytes", "fb_used", "fbusd")
 
 
 def find_memory_header(fieldnames: list[str]) -> str | None:
-    """Return the dcgmi column holding framebuffer-used memory in MiB."""
+    """Return the column holding framebuffer-used memory (MiB or bytes)."""
     for name in fieldnames:
         if not name:
             continue
@@ -300,11 +299,16 @@ def parse_csv(
         if timestamp_key is None:
             record.warnings.append("No timestamp column found in CSV")
 
+        # ``fb_used_bytes`` reports bytes; older columns are already in MiB.
+        memory_is_bytes = "bytes" in memory_key.lower()
+
         raw_rows: list[tuple[datetime | None, float, str | None]] = []
         for row in reader:
             memory = parse_memory_mib(row.get(memory_key, ""))
             if memory is None:
                 continue
+            if memory_is_bytes:
+                memory /= 1024.0 * 1024.0
             timestamp = (
                 parse_timestamp(row.get(timestamp_key, ""))
                 if timestamp_key

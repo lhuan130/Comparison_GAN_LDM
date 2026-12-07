@@ -19,18 +19,25 @@
 
 INTERVAL_MS=1000
 
-# Fields supported at MIG GPU-instance scope:
-#   250-254  framebuffer total/free/used/reserved/{used/(tot-res)} (MiB)
-#   1001-1005 graphics, SM, occupancy, tensor, and DRAM activity (ratios)
-DCGM_FIELDS="250,251,252,253,254,1001,1002,1003,1004,1005"
+# Fields collected at MIG GPU-instance scope. The framebuffer MiB fields
+# (250-253) and the derived percent (254) are deprecated and not reliably
+# reported per MIG instance, so collect the byte-scoped equivalents instead:
+#   1625-1628  framebuffer capacity/free/used/reserved (bytes)
+#   1001-1005  graphics, SM, occupancy, tensor, and DRAM activity (ratios)
+DCGM_FIELDS="1625,1626,1627,1628,1001,1002,1003,1004,1005"
+
+# Stable CSV column names, in the same order as DCGM_FIELDS. Emitting these
+# explicitly avoids depending on dcgmi's version-specific dmon short names.
+DCGM_COLUMNS="fb_capacity_bytes,fb_free_bytes,fb_used_bytes,fb_reserved_bytes,gr_engine_active,sm_active,sm_occupancy,tensor_active,dram_active"
 
 OUTPUT_CSV="benchmark/mig_mem_${SLURM_JOB_ID}.csv"
 RAW_DMON="${OUTPUT_CSV}.raw"
 
-# Keep diagnostic copies (these are the same files collected in share_dir/).
-dcgmi discovery -c > share_dir/dcgmi_out.txt 2>&1
-dcgmi dmon -e 250 -i 0 -d 1000 -c 1 > share_dir/dcgmi_parent_out.txt 2>&1
-nvidia-smi -L > share_dir/nvsmiL_out.txt 2>&1
+# Startup diagnostics (written to the working directory, where the MIG/entity
+# resolution below reads them back).
+dcgmi discovery -c > dcgmi_out.txt 2>&1
+dcgmi dmon -e 1627 -i 0 -d 1000 -c 1 > dcgmi_parent_out.txt 2>&1
+nvidia-smi -L > nvsmiL_out.txt 2>&1
 
 # ---- 1. Read the MIG devices visible to this job ----
 # nvidia-smi -L example:
@@ -241,13 +248,10 @@ cleanup() {
     fi
 
     {
-        # dmon prints the field names in its first "#Entity ..." header line.
-        header_line=$(grep -m1 -E '^#[[:space:]]*Entity' "$RAW_DMON" 2>/dev/null || true)
-        header_line="${header_line#*Entity}"
-        read -r -a header_fields <<< "$header_line"
-        if (( ${#header_fields[@]} == 0 )); then
-            IFS=',' read -r -a header_fields <<< "$DCGM_FIELDS"
-        fi
+        # Emit the CSV header from the stable DCGM_COLUMNS list (the dmon
+        # "#Entity ..." header uses version-specific short names, so it is not
+        # relied on here).
+        IFS=',' read -r -a header_fields <<< "$DCGM_COLUMNS"
 
         printf 'timestamp,entity_id,mig_uuid'
         for name in "${header_fields[@]}"; do
