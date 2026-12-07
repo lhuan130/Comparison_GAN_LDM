@@ -3,7 +3,7 @@
 #SBATCH -N 1
 #SBATCH -c 4
 #SBATCH -G a100.20gb:1
-#SBATCH -t 0-0:02
+#SBATCH -t 0-0:20
 #SBATCH --mail-type=ALL
 #SBATCH --mail-user="lhuan130@asu.edu"
 
@@ -27,13 +27,13 @@ INTERVAL_MS=1000
 #   1001-1005 graphics, SM, occupancy, tensor, and DRAM activity (ratios)
 DCGM_FIELDS="250,251,252,253,1001,1002,1003,1004,1005"
 
-OUTPUT_CSV="mig_mem_${SLURM_JOB_ID}.csv"
+OUTPUT_CSV="benchmark/mig_mem_${SLURM_JOB_ID}.csv"
 RAW_DMON="${OUTPUT_CSV}.raw"
 
 # Keep diagnostic copies (these are the same files collected in share_dir/).
-dcgmi discovery -c > dcgmi_out.txt 2>&1
-dcgmi dmon -e 250 -i 0 -d 1000 -c 1 > dcgmi_parent_out.txt 2>&1
-nvidia-smi -L > nvsmiL_out.txt 2>&1
+dcgmi discovery -c > share_dir/dcgmi_out.txt 2>&1
+dcgmi dmon -e 250 -i 0 -d 1000 -c 1 > share_dir/dcgmi_parent_out.txt 2>&1
+nvidia-smi -L > share_dir/nvsmiL_out.txt 2>&1
 
 # ---- 1. Read the MIG devices visible to this job ----
 # nvidia-smi -L example:
