@@ -1,4 +1,4 @@
-"""Collate nvidia-smi benchmark CSVs and SLURM accounting data.
+"""Collate nvidia-smi/dcgmi benchmark CSVs and SLURM accounting data.
 
 For every ``benchmark/*.csv`` file this script:
 
@@ -10,18 +10,19 @@ For every ``benchmark/*.csv`` file this script:
    file. If not, it runs ``sacct``/``seff`` and saves successful output to
    the same locations.
 3. Warns and skips a saved file that cannot be parsed.
-4. Parses ``memory.used [MiB]``, groups rows that belong to the same
-   timestamp/cycle, sums the indexed GPUs into one value per timestamp, and
-   reports combined min/max/average.
+4. Parses the memory-usage column (``memory.used [MiB]`` for nvidia-smi,
+   ``FBUSD`` for dcgmi), groups rows that belong to the same timestamp/cycle,
+   sums the indexed GPUs into one value per timestamp, and reports combined
+   min/max/average.
 5. Prints a table with:
    Job Script Name, Average Memory Usage, Average Memory Usage %,
    Maximum Memory Usage, Job Walltime.
 
 The per-GPU breakdown is still shown in the details output. New CSVs should
-include an ``index`` or ``uuid`` column in the nvidia-smi query. For legacy
-CSVs, rows are grouped into per-sample cycles using timestamp gaps, and the
-resulting devices are labelled ``gpu_0``, ``gpu_1``, ...; these are
-positional, not stable physical GPU IDs.
+include an ``index``/``uuid`` column (nvidia-smi) or a ``mig_uuid``/
+``entity_id`` column (dcgmi). For legacy CSVs, rows are grouped into
+per-sample cycles using timestamp gaps, and the resulting devices are labelled
+``gpu_0``, ``gpu_1``, ...; these are positional, not stable physical GPU IDs.
 
 ``sacct`` and ``seff`` are cluster-only tools. If they are unavailable or
 fail, the script continues and uses the CSV timestamps as the walltime
@@ -202,13 +203,43 @@ def find_header(fieldnames: list[str], needle: str) -> str | None:
     return None
 
 
-def find_gpu_header(fieldnames: list[str]) -> str | None:
+_MEMORY_HEADER_MARKERS = ("memory.used", "fb_used", "fbusd")
+
+
+def find_memory_header(fieldnames: list[str]) -> str | None:
+    """Return the column holding memory usage in MiB.
+
+    Recognises the nvidia-smi ``memory.used [MiB]`` column and the dcgmi dmon
+    ``FBUSD`` column (DCGM field 252, ``fb_used``, framebuffer used in MiB).
+    """
     for name in fieldnames:
         if not name:
             continue
         normalized = name.strip().lower()
-        if normalized in ("index", "gpu", "gpu_index", "gpu_uuid", "uuid"):
+        if any(marker in normalized for marker in _MEMORY_HEADER_MARKERS):
             return name
+    return find_header(fieldnames, "memory")
+
+
+def find_gpu_header(fieldnames: list[str]) -> str | None:
+    """Return the column that identifies an individual GPU/entity.
+
+    Checks, in priority order, the identifier columns emitted by dcgmi
+    (``mig_uuid``, ``entity_id``) and nvidia-smi (``uuid``/``gpu_uuid``,
+    ``index``/``gpu``/``gpu_index``).
+    """
+    normalized = {name.strip().lower(): name for name in fieldnames if name}
+    for candidate in (
+        "mig_uuid",
+        "entity_id",
+        "uuid",
+        "gpu_uuid",
+        "index",
+        "gpu",
+        "gpu_index",
+    ):
+        if candidate in normalized:
+            return normalized[candidate]
     return None
 
 
@@ -255,13 +286,7 @@ def parse_csv(
             record.warnings.append("CSV has no header")
             return
 
-        memory_key = None
-        for name in reader.fieldnames:
-            if name and "memory.used" in name.lower():
-                memory_key = name
-                break
-        if memory_key is None:
-            memory_key = find_header(reader.fieldnames, "memory")
+        memory_key = find_memory_header(reader.fieldnames)
         timestamp_key = find_header(reader.fieldnames, "timestamp")
         gpu_key = find_gpu_header(reader.fieldnames)
 
@@ -354,12 +379,12 @@ def parse_csv(
             offset += len(group)
 
         if gpu_key:
-            add_groups(raw_groups, "index")
+            add_groups(raw_groups, gpu_key)
         else:
             add_groups(raw_groups, "cycle")
             record.warnings.append(
                 "GPU names are positional (gpu_0, gpu_1, ...) inferred from "
-                "timestamp cycles; add index/uuid to nvidia-smi for exact IDs."
+                "timestamp cycles; add an index/uuid/mig_uuid column for exact IDs."
             )
 
 

@@ -7,7 +7,6 @@
 #SBATCH --mail-type=ALL
 #SBATCH --mail-user="lhuan130@asu.edu"
 
-# --job-name=gpu-mem-monitor
 # --output=gpu-mem-monitor-%j.out
 # --gres=gpu:1  # Adjust to match your MIG resource request
 
@@ -302,8 +301,14 @@ trap 'exit 129' HUP
 # ============================================================
 # Your actual workload goes here
 # ============================================================
-#.venv/bin/python gan/acgan_mnist.py
-sleep 15
+# Run the job script passed as the first argument, e.g.:
+#   sbatch map_dcgmi.sh ldm_batch_mnist.sh
+if [[ -z "${1:-}" ]]; then
+    echo "Error: no job script provided. Usage: $0 <job-script>" >&2
+    exit 1
+fi
+
+"$1"
 echo "Workload finished."
 
 # The trap will stop dmon and produce the final CSV.
