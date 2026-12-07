@@ -17,6 +17,18 @@
 # So map MIG UUID -> parent GPU + MIG device with `nvidia-smi -L`, then use the
 # corresponding DCGM GPU-instance entity.
 
+# Resolve this script's own directory (the repo base) and refuse to run unless
+# launched from there, so the relative paths used below (benchmark/, share_dir/,
+# and the $1 test script) resolve correctly.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "$PWD" != "$SCRIPT_DIR" ]]; then
+    echo "Error: map_dcgmi.sh must be submitted from its own directory." >&2
+    echo "  expected: $SCRIPT_DIR" >&2
+    echo "  actual:   $PWD" >&2
+    echo "  Run: cd \"$SCRIPT_DIR\" && sbatch map_dcgmi.sh tests/<job>.sh" >&2
+    exit 1
+fi
+
 INTERVAL_MS=1000
 
 # Fields supported at MIG GPU-instance scope:
