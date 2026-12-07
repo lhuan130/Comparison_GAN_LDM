@@ -1,28 +1,27 @@
-"""Collate nvidia-smi/dcgmi benchmark CSVs and SLURM accounting data.
+"""Collate dcgmi (map_dcgmi.sh) benchmark CSVs and SLURM accounting data.
 
-For every ``benchmark/*.csv`` file this script:
+For every ``benchmark/mig_mem_*.csv`` file this script:
 
 1. Extracts the SLURM job id from the filename
-   (``acgan_mnist_infer_3133330.csv`` -> ``3133330``).
+   (``mig_mem_3131644.csv`` -> ``3131644``) and labels the run with the
+   SLURM job name from ``sacct`` (falling back to the filename when sacct
+   is unavailable).
 2. Looks for cached ``sacct``/``seff`` output at
    ``benchmark/slurm_<job_id>/sacct.txt`` and
    ``benchmark/slurm_<job_id>/seff.txt``. If present, it parses the saved
    file. If not, it runs ``sacct``/``seff`` and saves successful output to
    the same locations.
 3. Warns and skips a saved file that cannot be parsed.
-4. Parses the memory-usage column (``memory.used [MiB]`` for nvidia-smi,
-   ``FBUSD`` for dcgmi), groups rows that belong to the same timestamp/cycle,
-   sums the indexed GPUs into one value per timestamp, and reports combined
-   min/max/average.
+4. Parses the ``FBUSD`` column (DCGM field 252, framebuffer used, MiB) and
+   reports combined min/max/average memory usage. The other dcgmi columns --
+   total/free/reserved (250/251/253), the used-percent ratio (254, ``FBUSP``),
+   and the activity ratios (1001-1005) -- are ignored.
 5. Prints a table with:
    Job Script Name, Average Memory Usage, Average Memory Usage %,
    Maximum Memory Usage, Job Walltime.
 
-The per-GPU breakdown is still shown in the details output. New CSVs should
-include an ``index``/``uuid`` column (nvidia-smi) or a ``mig_uuid``/
-``entity_id`` column (dcgmi). For legacy CSVs, rows are grouped into
-per-sample cycles using timestamp gaps, and the resulting devices are labelled
-``gpu_0``, ``gpu_1``, ...; these are positional, not stable physical GPU IDs.
+Each CSV has one row per sample for the job's single MIG entity, so rows are
+used directly as per-timestamp samples; no multi-GPU grouping is needed.
 
 ``sacct`` and ``seff`` are cluster-only tools. If they are unavailable or
 fail, the script continues and uses the CSV timestamps as the walltime
@@ -45,7 +44,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-SACCT_FORMAT = "jobid,jobname%26,avecpu,maxrss,cputime,allocTRES%42,state"
+SACCT_FORMAT = "jobid,jobname,avecpu,maxrss,cputime,allocTRES,state"
 SLURM_STATE_RE = re.compile(
     r"\b(COMPLETED|FAILED|CANCELLED|TIMEOUT|RUNNING|PENDING|"
     r"OUT_OF_MEMORY|NODE_FAIL|PREEMPTED|BOOT_FAIL|DEADLINE)\b"
@@ -69,6 +68,7 @@ class BenchmarkRecord:
     seff_file: Path | None = None
     sacct_state: str | None = None
     sacct_maxrss: str | None = None
+    sacct_jobname: str | None = None
     seff_state: str | None = None
     warnings: list[str] = field(default_factory=list)
 
@@ -179,7 +179,11 @@ _MEMORY_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([KMG]i?B|B)?", re.IGNORECASE)
 
 
 def parse_memory_mib(raw: str) -> float | None:
-    """Parse nvidia-smi memory values (normally MiB) into MiB."""
+    """Parse a memory value into MiB.
+
+    dcgmi dmon reports framebuffer fields as bare integer MiB; nvidia-smi
+    appends a unit (``MiB``). Both forms are handled.
+    """
     match = _MEMORY_RE.search(raw)
     if not match:
         return None
@@ -203,22 +207,22 @@ def find_header(fieldnames: list[str], needle: str) -> str | None:
     return None
 
 
-_MEMORY_HEADER_MARKERS = ("memory.used", "fb_used", "fbusd")
+# map_dcgmi.sh monitors DCGM fields 250-254 and 1001-1005. Only field 252
+# (``FBUSD``/``fb_used``, framebuffer used) is a memory *size* in MiB. Field
+# 254 (``FBUSP``/``fb_used_percent``) is a ratio, and fields 250/251/253 are
+# total/free/reserved, so all of those must be excluded from the memory math.
+_MEMORY_HEADER_NAMES = ("fbusd", "fb_used")
 
 
 def find_memory_header(fieldnames: list[str]) -> str | None:
-    """Return the column holding memory usage in MiB.
-
-    Recognises the nvidia-smi ``memory.used [MiB]`` column and the dcgmi dmon
-    ``FBUSD`` column (DCGM field 252, ``fb_used``, framebuffer used in MiB).
-    """
+    """Return the dcgmi column holding framebuffer-used memory in MiB."""
     for name in fieldnames:
         if not name:
             continue
         normalized = name.strip().lower()
-        if any(marker in normalized for marker in _MEMORY_HEADER_MARKERS):
+        if normalized in _MEMORY_HEADER_NAMES:
             return name
-    return find_header(fieldnames, "memory")
+    return None
 
 
 def find_gpu_header(fieldnames: list[str]) -> str | None:
@@ -389,28 +393,36 @@ def parse_csv(
 
 
 def parse_sacct_text(text: str, job_id: str) -> dict | None:
-    """Parse enough of sacct output to confirm it belongs to the job."""
-    if not text.strip() or job_id not in text:
+    """Parse ``sacct --parsable2`` output for the job's name/state/maxrss.
+
+    Rows are pipe-delimited: ``jobid|jobname|avecpu|maxrss|cputime|allocTRES|state``.
+    The main job row has ``jobid == job_id``; the ``.batch`` step carries MaxRSS.
+    """
+    if not text.strip():
         return None
 
-    state_match = SLURM_STATE_RE.search(text)
-    if not state_match:
-        return None
+    jobname: str | None = None
+    state: str | None = None
+    maxrss: str | None = None
 
-    maxrss = None
     for line in text.splitlines():
-        if ".bat" not in line:
+        fields = [field.strip() for field in line.split("|")]
+        if not fields or not fields[0]:
             continue
-        for token in line.split():
-            if re.fullmatch(r"\d+(?:\.\d+)?[KMG]", token):
-                maxrss = token
-                break
-        if maxrss:
-            break
+        jobid_field = fields[0]
+        if jobid_field == job_id:
+            jobname = fields[1] if len(fields) > 1 else None
+            state = fields[-1] if len(fields) > 6 else None
+        elif jobid_field == f"{job_id}.batch":
+            maxrss = fields[3] if len(fields) > 3 else None
+
+    if not jobname and not state:
+        return None
 
     return {
-        "state": state_match.group(1),
-        "maxrss": maxrss,
+        "jobname": jobname or None,
+        "state": state or None,
+        "maxrss": maxrss or None,
     }
 
 
@@ -518,6 +530,9 @@ def collect_record(
             record.sacct_file = sacct_file
             record.sacct_state = parsed["state"]
             record.sacct_maxrss = parsed["maxrss"]
+            record.sacct_jobname = parsed["jobname"]
+            if record.sacct_jobname:
+                record.script_name = record.sacct_jobname
     elif sacct_path:
         slurm_dir.mkdir(parents=True, exist_ok=True)
         ok, message = run_tool(
@@ -526,6 +541,8 @@ def collect_record(
                 "-j",
                 job_id,
                 f"--format={SACCT_FORMAT}",
+                "--parsable2",
+                "--noheader",
             ],
             sacct_file,
             slurm_dir / "sacct.err.txt",
@@ -540,6 +557,9 @@ def collect_record(
                 record.sacct_file = sacct_file
                 record.sacct_state = parsed["state"]
                 record.sacct_maxrss = parsed["maxrss"]
+                record.sacct_jobname = parsed["jobname"]
+                if record.sacct_jobname:
+                    record.script_name = record.sacct_jobname
         else:
             record.warnings.append(f"sacct: {message}")
     else:
@@ -740,7 +760,7 @@ def write_summary(records: list[BenchmarkRecord], outdir: Path) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Collate nvidia-smi benchmark CSVs with SLURM sacct/seff data.",
+        description="Collate dcgmi (map_dcgmi.sh) benchmark CSVs with SLURM sacct/seff data.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--benchmark-dir", type=Path, default=Path("benchmark"))
@@ -771,9 +791,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
-    csv_files = sorted(args.benchmark_dir.glob("*.csv"))
+    csv_files = sorted(args.benchmark_dir.glob("mig_mem_*.csv"))
     if not csv_files:
-        print(f"No CSV files found in {args.benchmark_dir}", file=sys.stderr)
+        print(
+            f"No mig_mem_*.csv files found in {args.benchmark_dir}",
+            file=sys.stderr,
+        )
         return 1
 
     sacct_path = shutil.which("sacct")
