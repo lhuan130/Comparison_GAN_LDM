@@ -3,7 +3,7 @@
 #SBATCH -N 1
 #SBATCH -c 8
 #SBATCH -G a100.20gb:1
-#SBATCH -t 0-2:00
+#SBATCH -t 0-2:15
 #SBATCH --mail-type=ALL
 #SBATCH --mail-user="lhuan130@asu.edu"
 

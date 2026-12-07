@@ -11,3 +11,8 @@ runs/
 __pycache__/
 *.pyc
 benchmark/
+results/
+data_in64/
+*.raw
+dcgmi_out.txt
+.swp
