@@ -3,12 +3,10 @@
 #SBATCH -N 1
 #SBATCH -c 4
 #SBATCH -G a100.20gb:1
-#SBATCH -t 0-0:20
 #SBATCH --mail-type=ALL
 #SBATCH --mail-user="lhuan130@asu.edu"
 
-# --output=gpu-mem-monitor-%j.out
-# --gres=gpu:1  # Adjust to match your MIG resource request
+# -t 0-0:20 #Time must be set in the calling of this script or it will simply allocate poorly
 
 # Slurm gives a MIG job a MIG UUID (usually through CUDA_VISIBLE_DEVICES).
 # DCGM does not accept that UUID directly:
@@ -22,9 +20,9 @@
 INTERVAL_MS=1000
 
 # Fields supported at MIG GPU-instance scope:
-#   250-253  framebuffer total/free/used/reserved (MiB)
+#   250-254  framebuffer total/free/used/reserved/{used/(tot-res)} (MiB)
 #   1001-1005 graphics, SM, occupancy, tensor, and DRAM activity (ratios)
-DCGM_FIELDS="250,251,252,253,1001,1002,1003,1004,1005"
+DCGM_FIELDS="250,251,252,253,254,1001,1002,1003,1004,1005"
 
 OUTPUT_CSV="benchmark/mig_mem_${SLURM_JOB_ID}.csv"
 RAW_DMON="${OUTPUT_CSV}.raw"
