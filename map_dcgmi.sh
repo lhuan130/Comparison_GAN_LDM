@@ -29,32 +29,15 @@ dcgmi discovery -c > dcgmi_out.txt 2>&1
 dcgmi dmon -e 252 -i 0 -d 1000 -c 1 > dcgmi_parent_out.txt 2>&1
 nvidia-smi -L > nvsmiL_out.txt 2>&1
 
-# ---- 1. Resolve the MIG UUID assigned by Slurm ----
-# CUDA_VISIBLE_DEVICES is what the job actually uses; the Slurm variables are
-# fallbacks.  Each can be a comma-separated list.
-MIG_UUID=""
-for candidate in "${CUDA_VISIBLE_DEVICES:-}" "${SLURM_JOB_GPUS:-}" "${SLURM_GPUS_ON_NODE:-}"; do
-    MIG_UUID=$(printf '%s\n' "$candidate" | tr ',' '\n' | grep -m1 '^MIG-' || true)
-    [[ -n "$MIG_UUID" ]] && break
-done
-
-if [[ -z "$MIG_UUID" ]]; then
-    echo "Error: no MIG UUID found in CUDA_VISIBLE_DEVICES, SLURM_JOB_GPUS, or SLURM_GPUS_ON_NODE." >&2
-    echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<unset>}" >&2
-    echo "SLURM_JOB_GPUS=${SLURM_JOB_GPUS:-<unset>}" >&2
-    exit 1
-fi
-
-echo "MIG UUID: $MIG_UUID"
-
-# ---- 2. Map the MIG UUID to its parent GPU and MIG device ----
+# ---- 1. Read the MIG devices visible to this job ----
 # nvidia-smi -L example:
 #   GPU 0: NVIDIA A100-SXM4-80GB (UUID: GPU-ca56...)
 #     MIG 1g.20gb     Device  0: (UUID: MIG-43a4...)
 # DCGM refers to the same MIG device by the placement "I <gpu>/<device + 1>".
-GPU_INDEX=""
-GPU_UUID=""
-DEVICE_INDEX=""
+MIG_UUIDS=()
+MIG_GPU_INDEXES=()
+MIG_GPU_UUIDS=()
+MIG_DEVICE_INDEXES=()
 CUR_GPU_INDEX=""
 CUR_GPU_UUID=""
 while IFS= read -r line; do
@@ -64,28 +47,120 @@ while IFS= read -r line; do
         if [[ "$line" =~ UUID:[[:space:]]+(GPU-[A-Za-z0-9-]+) ]]; then
             CUR_GPU_UUID="${BASH_REMATCH[1]}"
         fi
-    elif [[ "$line" == *"$MIG_UUID"* ]]; then
-        GPU_INDEX="$CUR_GPU_INDEX"
-        GPU_UUID="$CUR_GPU_UUID"
+    elif [[ "$line" == *MIG-* ]]; then
+        if [[ "$line" =~ (MIG-[A-Za-z0-9/-]+) ]]; then
+            this_mig_uuid="${BASH_REMATCH[1]}"
+        else
+            continue
+        fi
         if [[ "$line" =~ Device[[:space:]]+([0-9]+) ]]; then
-            DEVICE_INDEX="${BASH_REMATCH[1]}"
+            this_device_index="${BASH_REMATCH[1]}"
         elif [[ "$line" =~ MIG-GPU-[^/]+/([0-9]+)/([0-9]+) ]]; then
             # Older driver notation: MIG-GPU-<uuid>/<gpu-instance>/<compute-instance>
-            DEVICE_INDEX="$(( BASH_REMATCH[1] - 1 ))"
+            this_device_index="$(( BASH_REMATCH[1] - 1 ))"
+        else
+            this_device_index="${#MIG_UUIDS[@]}"
         fi
-        break
+        MIG_UUIDS+=("$this_mig_uuid")
+        MIG_GPU_INDEXES+=("$CUR_GPU_INDEX")
+        MIG_GPU_UUIDS+=("$CUR_GPU_UUID")
+        MIG_DEVICE_INDEXES+=("$this_device_index")
     fi
 done < nvsmiL_out.txt
 
-if [[ -z "$GPU_INDEX" || -z "$DEVICE_INDEX" ]]; then
-    echo "Error: could not map MIG UUID $MIG_UUID to a GPU/MIG device in nvidia-smi -L." >&2
+if (( ${#MIG_UUIDS[@]} == 0 )); then
+    echo "Error: nvidia-smi -L did not report any MIG devices." >&2
     cat nvsmiL_out.txt >&2
     exit 1
 fi
 
+echo "Slurm allocation: CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<unset>} SLURM_JOB_GPUS=${SLURM_JOB_GPUS:-<unset>} SLURM_GPUS_ON_NODE=${SLURM_GPUS_ON_NODE:-<unset>}"
+echo "Visible MIG devices (${#MIG_UUIDS[@]}):"
+for i in "${!MIG_UUIDS[@]}"; do
+    echo "  [$i] parent GPU ${MIG_GPU_INDEXES[$i]} (${MIG_GPU_UUIDS[$i]}), device ${MIG_DEVICE_INDEXES[$i]}, ${MIG_UUIDS[$i]}"
+done
+
+# ---- 2. Resolve which visible MIG device belongs to the job ----
+# Slurm may expose a MIG UUID directly, or only numeric IDs.  When numeric,
+# SLURM_JOB_GPUS is the global GRES device index while CUDA_VISIBLE_DEVICES is
+# the index relative to the devices in this job's cgroup.
+ENV_MIG_UUID=""
+for candidate in "${CUDA_VISIBLE_DEVICES:-}" "${SLURM_JOB_GPUS:-}" "${SLURM_STEP_GPUS:-}"; do
+    ENV_MIG_UUID=$(printf '%s\n' "$candidate" | tr ',' '\n' | grep -m1 '^MIG-' || true)
+    [[ -n "$ENV_MIG_UUID" ]] && break
+done
+
+MIG_INDEX=-1
+if [[ -n "$ENV_MIG_UUID" ]]; then
+    for i in "${!MIG_UUIDS[@]}"; do
+        if [[ "${MIG_UUIDS[$i]}" == "$ENV_MIG_UUID" ]]; then
+            MIG_INDEX=$i
+            break
+        fi
+    done
+    if (( MIG_INDEX < 0 )); then
+        echo "Error: MIG UUID $ENV_MIG_UUID from the environment is not visible in nvidia-smi -L." >&2
+        cat nvsmiL_out.txt >&2
+        exit 1
+    fi
+    echo "MIG UUID from environment: $ENV_MIG_UUID"
+else
+    CUDA_FIRST="${CUDA_VISIBLE_DEVICES%%,*}"
+    SLURM_FIRST="${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-}}"
+    SLURM_FIRST="${SLURM_FIRST%%,*}"
+    TOTAL=${#MIG_UUIDS[@]}
+
+    ALLOC_COUNT="${SLURM_GPUS_ON_NODE:-}"
+    if [[ ! "$ALLOC_COUNT" =~ ^[0-9]+$ ]]; then
+        ALLOC_COUNT=$(printf '%s\n' "${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-}}" | tr ',' '\n' | grep -c '[0-9]' || true)
+    fi
+
+    if [[ "$ALLOC_COUNT" =~ ^[0-9]+$ ]] && (( ALLOC_COUNT > 0 && TOTAL == ALLOC_COUNT )) &&
+       [[ "$CUDA_FIRST" =~ ^[0-9]+$ ]] && (( CUDA_FIRST < TOTAL )); then
+        # nvidia-smi shows only the job's MIG device(s); CUDA's index is local.
+        MIG_INDEX="$CUDA_FIRST"
+        echo "Resolved CUDA_VISIBLE_DEVICES=$CUDA_FIRST against $TOTAL job-visible MIG device(s)."
+    elif [[ "$SLURM_FIRST" =~ ^[0-9]+$ ]] && (( SLURM_FIRST < TOTAL )); then
+        # nvidia-smi shows more devices than the job owns; use the global GRES
+        # index that Slurm allocated.
+        MIG_INDEX="$SLURM_FIRST"
+        echo "Resolved global SLURM_JOB_GPUS=$SLURM_FIRST against $TOTAL MIG device(s)."
+    elif [[ "$CUDA_FIRST" =~ ^[0-9]+$ ]] && (( CUDA_FIRST < TOTAL )); then
+        MIG_INDEX="$CUDA_FIRST"
+        echo "Resolved CUDA_VISIBLE_DEVICES=$CUDA_FIRST against $TOTAL MIG device(s)."
+    elif [[ "$SLURM_FIRST" =~ ^[0-9]+$ ]]; then
+        # Last resort: treat SLURM_JOB_GPUS as a parent GPU index.
+        for i in "${!MIG_GPU_INDEXES[@]}"; do
+            if [[ "${MIG_GPU_INDEXES[$i]}" == "$SLURM_FIRST" ]]; then
+                MIG_INDEX=$i
+                echo "Resolved SLURM_JOB_GPUS=$SLURM_FIRST as a parent GPU; using its first MIG device."
+                break
+            fi
+        done
+    fi
+
+    if (( MIG_INDEX < 0 )); then
+        echo "Error: could not map numeric Slurm GPU allocation to a MIG device." >&2
+        echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<unset>}" >&2
+        echo "SLURM_JOB_GPUS=${SLURM_JOB_GPUS:-<unset>}" >&2
+        echo "SLURM_GPUS_ON_NODE=${SLURM_GPUS_ON_NODE:-<unset>}" >&2
+        echo "Visible MIG devices:" >&2
+        for i in "${!MIG_UUIDS[@]}"; do
+            echo "  [$i] parent GPU ${MIG_GPU_INDEXES[$i]} (${MIG_GPU_UUIDS[$i]}), device ${MIG_DEVICE_INDEXES[$i]}, ${MIG_UUIDS[$i]}" >&2
+        done
+        exit 1
+    fi
+fi
+
+MIG_UUID="${MIG_UUIDS[$MIG_INDEX]}"
+GPU_INDEX="${MIG_GPU_INDEXES[$MIG_INDEX]}"
+GPU_UUID="${MIG_GPU_UUIDS[$MIG_INDEX]}"
+DEVICE_INDEX="${MIG_DEVICE_INDEXES[$MIG_INDEX]}"
+
 INSTANCE_INDEX=$(( DEVICE_INDEX + 1 ))
 DCGM_PLACEMENT="${GPU_INDEX}/${INSTANCE_INDEX}"
 DCGM_SELECTOR="$DCGM_PLACEMENT"
+echo "Selected MIG UUID: ${MIG_UUID}"
 echo "Parent GPU: ${GPU_INDEX} (${GPU_UUID}), MIG device ${DEVICE_INDEX} -> DCGM placement ${DCGM_PLACEMENT}"
 
 # ---- 3. Find the numeric DCGM EntityID for that GPU instance ----
