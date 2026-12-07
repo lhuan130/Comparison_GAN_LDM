@@ -20,13 +20,19 @@
 # So map MIG UUID -> parent GPU + MIG device with `nvidia-smi -L`, then use the
 # corresponding DCGM GPU-instance entity.
 
-INTERVAL_MS=5000
+INTERVAL_MS=1000
+
+# Fields supported at MIG GPU-instance scope:
+#   250-253  framebuffer total/free/used/reserved (MiB)
+#   1001-1005 graphics, SM, occupancy, tensor, and DRAM activity (ratios)
+DCGM_FIELDS="250,251,252,253,1001,1002,1003,1004,1005"
+
 OUTPUT_CSV="mig_mem_${SLURM_JOB_ID}.csv"
 RAW_DMON="${OUTPUT_CSV}.raw"
 
 # Keep diagnostic copies (these are the same files collected in share_dir/).
 dcgmi discovery -c > dcgmi_out.txt 2>&1
-dcgmi dmon -e 252 -i 0 -d 1000 -c 1 > dcgmi_parent_out.txt 2>&1
+dcgmi dmon -e 250 -i 0 -d 1000 -c 1 > dcgmi_parent_out.txt 2>&1
 nvidia-smi -L > nvsmiL_out.txt 2>&1
 
 # ---- 1. Read the MIG devices visible to this job ----
@@ -217,9 +223,9 @@ else
 fi
 
 # ---- 4. Start DCGM monitoring for that single MIG instance ----
-# Field 252 = DCGM_FI_DEV_FB_USED (framebuffer used in MiB).
+# All fields in DCGM_FIELDS are supported at MIG GPU-instance scope.
 START_EPOCH=$(date +%s)
-dcgmi dmon -e 252 -i "$DCGM_SELECTOR" -d "$INTERVAL_MS" > "$RAW_DMON" 2>&1 &
+dcgmi dmon -e "$DCGM_FIELDS" -i "$DCGM_SELECTOR" -d "$INTERVAL_MS" > "$RAW_DMON" 2>&1 &
 DMON_PID=$!
 
 # Fail early if the selector was rejected instead of silently producing no data.
@@ -232,31 +238,66 @@ fi
 
 # ---- 5. Graceful shutdown and CSV formatting ----
 cleanup() {
-    kill "$DMON_PID" 2>/dev/null
-    wait "$DMON_PID" 2>/dev/null
+    if [[ -n "${DMON_PID:-}" ]]; then
+        kill "$DMON_PID" 2>/dev/null
+        wait "$DMON_PID" 2>/dev/null
+    fi
 
     {
-        echo "timestamp,entity_id,mig_uuid,fb_used_mib"
+        # dmon prints the field names in its first "#Entity ..." header line.
+        header_line=$(grep -m1 -E '^#[[:space:]]*Entity' "$RAW_DMON" 2>/dev/null || true)
+        header_line="${header_line#*Entity}"
+        read -r -a header_fields <<< "$header_line"
+        if (( ${#header_fields[@]} == 0 )); then
+            IFS=',' read -r -a header_fields <<< "$DCGM_FIELDS"
+        fi
+
+        printf 'timestamp,entity_id,mig_uuid'
+        for name in "${header_fields[@]}"; do
+            printf ',%s' "$name"
+        done
+        printf '\n'
+
+        # dmon emits one row per selected entity per sampling interval.  We
+        # select one MIG entity, so each data row corresponds to one sample.
         sample=0
+        data_rows=0
+        columns_warned=0
         while IFS= read -r line; do
             [[ "$line" =~ ^[[:space:]]*# ]] && continue
             [[ -z "${line//[[:space:]]/}" ]] && continue
-            # Data rows are "GPU 0 <value>", "GPU-I <id> <value>", or
-            # "GPU-CI <id> <value>".  The value is always the last field.
+            # Data rows are "GPU 0 <values...>", "GPU-I <id> <values...>", or
+            # "GPU-CI <id> <values...>".  Columns 3..N are the metric values.
             if [[ "$line" =~ ^[[:space:]]*(GPU|GPU-I|GPU-CI)[[:space:]] ]]; then
                 read -r -a fields <<< "$line"
-                value="${fields[${#fields[@]}-1]}"
+                value_count=$(( ${#fields[@]} - 2 ))
+                if (( value_count != ${#header_fields[@]} )) && (( columns_warned == 0 )); then
+                    echo "Warning: dmon row has $value_count values but header has ${#header_fields[@]} columns." >&2
+                    columns_warned=1
+                fi
                 sample=$((sample + 1))
+                data_rows=$((data_rows + 1))
                 ts=$((START_EPOCH + sample * INTERVAL_MS / 1000))
                 stamp=$(date -d "@$ts" '+%Y-%m-%d %H:%M:%S')
-                printf '%s,%s,%s,%s\n' "$stamp" "$DCGM_SELECTOR" "$MIG_UUID" "$value"
+                printf '%s,%s,%s' "$stamp" "$DCGM_SELECTOR" "$MIG_UUID"
+                for ((j = 2; j < ${#fields[@]}; j++)); do
+                    printf ',%s' "${fields[$j]}"
+                done
+                printf '\n'
             fi
         done < "$RAW_DMON"
     } > "$OUTPUT_CSV"
 
-    rm -f "$RAW_DMON"
+    if (( data_rows == 0 )); then
+        echo "Warning: no dmon data rows parsed; leaving $RAW_DMON for inspection." >&2
+    else
+        rm -f "$RAW_DMON"
+    fi
 }
 trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 # ============================================================
 # Your actual workload goes here
