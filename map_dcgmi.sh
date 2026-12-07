@@ -306,7 +306,7 @@ if [[ -z "${1:-}" ]]; then
     exit 1
 fi
 
-"$1"
+bash "$1"
 echo "Workload finished."
 
 # The trap will stop dmon and produce the final CSV.
