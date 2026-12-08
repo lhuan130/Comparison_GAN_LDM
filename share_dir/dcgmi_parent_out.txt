@@ -1,3 +1,15 @@
-#Entity         FBUSD             
+=================================
+Environment Variable Information:
+=================================
+WARNING: CUDA_VISIBLE_DEVICES is set to 0 on dcgmi process. This does not affect which GPUs are selected for diagnostics. Unset CUDA_VISIBLE_DEVICES on dcgmi process. Set CUDA_VISIBLE_DEVICES on nv-hostengine to select GPUs.
+
+Variable Name: CUDA_VISIBLE_DEVICES
+Host: localhost
+Hostengine Process Value: (not set)
+Dcgmi Process Value: 0
+Status: Failed to get hostengine environment variable
+Please set the CUDA_VISIBLE_DEVICES env on nv-hostengine
+
+#Entity         FBTTL             
 ID                                
-GPU 0           2785              
+GPU 0           81920             
